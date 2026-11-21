@@ -1002,7 +1002,14 @@ mod custom_channel {
             let mut server = Server::new(runner_id);
             let state = server.state.clone();
 
+            // Cold kernel compilation can overflow a default Rust thread stack.
+            let stack_size = std::env::var("RUST_MIN_STACK")
+                .ok()
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or_default()
+                .max(16 * 1024 * 1024);
             let thread = std::thread::Builder::new()
+                .stack_size(stack_size)
                 .name(std::format!(
                     "DS{}-{}-{}",
                     match runner_id.stage {
@@ -1373,6 +1380,40 @@ mod tests {
             DeviceHandle::<MockService, ChannelDeviceHandle>::new,
             shutdown_device,
         )
+    }
+
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn device_runner_stack_floor() {
+        let size = mock_fixture()
+            .submit_blocking(|_| {
+                let mut attrs = std::mem::MaybeUninit::uninit();
+                let mut base = std::ptr::null_mut();
+                let mut size = 0;
+                // SAFETY: Inspect this live thread and destroy its attributes after querying them.
+                unsafe {
+                    assert_eq!(
+                        libc::pthread_getattr_np(libc::pthread_self(), attrs.as_mut_ptr()),
+                        0
+                    );
+                    let mut attrs = attrs.assume_init();
+                    let result = libc::pthread_attr_getstack(&attrs, &mut base, &mut size);
+                    assert_eq!(libc::pthread_attr_destroy(&mut attrs), 0);
+                    assert_eq!(result, 0);
+                }
+                size
+            })
+            .unwrap();
+        assert!(size >= 16 * 1024 * 1024, "worker stack is {size} bytes");
+        if let Some(host_size) = std::env::var("RUST_MIN_STACK")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+        {
+            assert!(
+                size >= host_size,
+                "worker stack is {size}, requested {host_size}"
+            );
+        }
     }
 
     #[test]
